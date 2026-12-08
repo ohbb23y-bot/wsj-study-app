@@ -1,7 +1,7 @@
-const cacheName = `wsj-study:${self.registration.scope}:v1`;
+const cacheName = `wsj-study:${self.registration.scope}:v3`;
 const cachePrefix = `wsj-study:${self.registration.scope}:`;
 const shell = [
-  "index.html", "style.css", "app.js", "storage.js", "study.js",
+  "index.html", "style.css", "app.js", "storage.js", "study.js", "platform.js", "ui.js", "progress.js",
   "manifest.webmanifest", "icons/study.svg", "icons/study-192.png", "icons/study-512.png",
 ].map(path => new URL(path, self.registration.scope).href);
 

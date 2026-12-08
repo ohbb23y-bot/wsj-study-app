@@ -1,39 +1,21 @@
-import { importStudy, loadSettings, readArticles, readStudy, saveArticles, saveProgress, saveSettings } from "./storage.js";
+import * as storage from "./storage.js";
+import * as platform from "./platform.js";
+import { button, element, group, muted } from "./ui.js";
+const { importStudy, readArticles, readStudy, saveArticles, saveProgress } = storage;
 import { categoryLabel, indexTerms, localDate, reviewTerm, termKey } from "./study.js";
 
 const view = document.querySelector("#view");
 const status = document.querySelector("#status");
 const refreshButton = document.querySelector("#refresh");
-const dev = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname)
-  && new URLSearchParams(location.search).get("dev") === "1";
-let settings = loadSettings();
 let articles = [];
+let issues = [];
+let issueDate;
 let terms = [];
 let study = new Map();
-let route = { tab: dev || settings.token ? "articles" : "settings" };
+let route = { tab: platform.canRefresh() ? "articles" : "settings" };
 let pending;
 let questionSet;
 let reviewQueue;
-
-function element(tag, text, className) {
-  const node = document.createElement(tag);
-  if (text !== undefined && text !== null) node.textContent = text;
-  if (className) node.className = className;
-  return node;
-}
-
-function group(tag, className, ...children) {
-  const node = element(tag, null, className);
-  node.append(...children.filter(Boolean));
-  return node;
-}
-
-function button(label, action, className) {
-  const node = element("button", label, className);
-  node.type = "button";
-  node.addEventListener("click", action);
-  return node;
-}
 
 function speak(text) {
   if (!text || !("speechSynthesis" in window)) return null;
@@ -51,10 +33,6 @@ function title(text) {
   return element("h1", text, "heading");
 }
 
-function muted(text) {
-  return element("p", text, "muted");
-}
-
 function section(heading, ...children) {
   return group("section", "card", element("h2", heading), ...children);
 }
@@ -63,19 +41,21 @@ const headline = article => article.analysis.headline_ko || article.title || art
 const category = value => Object.hasOwn(categoryLabel, value) ? categoryLabel[value] : "기타";
 const dateOf = article => (article.published || "").slice(0, 10);
 const progress = key => study.get(`term:${key}`) || {};
-const source = () => (dev ? "dev" : `${settings.owner || ""}/${settings.repo || ""}`.toLowerCase());
-
 function showStatus(message, needsSettings = false) {
   status.replaceChildren(document.createTextNode(message));
   if (needsSettings) status.append(button("설정 열기", () => navigate("settings")));
 }
 
-function replaceArticles(list) {
+function replaceArticles(payload) {
+  const list = Array.isArray(payload) ? payload : payload.articles;
+  issues = Array.isArray(payload.issues) ? payload.issues : [];
+  issueDate = payload.issue_date;
   articles = [...list].sort((a, b) => (b.published || "").localeCompare(a.published || ""));
   terms = indexTerms(articles);
 }
 
-function validArticles(value) {
+function validArticles(payload) {
+  const value = Array.isArray(payload) ? payload : payload?.articles;
   const texts = values => Array.isArray(values) && values.every(text => typeof text === "string");
   return Array.isArray(value) && value.every(article => {
     const analysis = article?.analysis;
@@ -90,9 +70,9 @@ function validArticles(value) {
 }
 
 async function refreshData() {
-  const key = source();
+  const key = platform.sourceKey();
   if (pending) return;
-  if (!dev && !settings.token) {
+  if (!platform.canRefresh()) {
     showStatus(articles.length ? "저장된 기사 보기 · GitHub 연결이 해제됐습니다." : "설정에서 기사 저장소를 연결하세요.", true);
     return;
   }
@@ -103,30 +83,22 @@ async function refreshData() {
   refreshButton.disabled = true;
   showStatus("새 기사를 확인하는 중입니다.");
   try {
-    const url = dev ? "./sample/articles.json" : `https://api.github.com/repos/${encodeURIComponent(settings.owner)}/${encodeURIComponent(settings.repo)}/contents/articles.json?ref=data`;
-    const headers = dev ? {} : {
-      Accept: "application/vnd.github.raw+json",
-      Authorization: `Bearer ${settings.token}`,
-    };
-    const response = await fetch(url, { headers, cache: "no-store", redirect: "error", signal: request.signal });
+    const { articles: list, settingsMessage } = await platform.fetchArticles(request.signal);
     if (pending !== request) return;
-    if (response.status === 401 || (response.status === 403 && response.headers.get("x-ratelimit-remaining") !== "0")) {
-      showStatus("GitHub 토큰이 만료됐거나 권한이 부족합니다. 저장된 기사는 계속 볼 수 있습니다.", true);
+    if (settingsMessage) {
+      showStatus(settingsMessage, true);
       return;
     }
-    if (response.status === 404 && !dev) {
-      showStatus("기사 파일을 찾을 수 없습니다. 저장소 이름, 토큰 권한, data 브랜치를 확인하세요.", true);
-      return;
-    }
-    if (!response.ok) throw new Error("Could not retrieve articles");
-    const list = await response.json();
     if (!validArticles(list)) throw new Error("Unexpected article format");
     if (pending !== request) return;
     await saveArticles(key, list);
     if (pending !== request) return;
     const wasEmpty = !articles.length;
     replaceArticles(list);
-    showStatus(dev ? `로컬 샘플 · 기사 ${articles.length}건` : `기사 ${articles.length}건 · 업데이트 완료`);
+    showStatus(platform.articleStatus(articles.length));
+    if (route.tab === "settings" && platform.settingsOnly) {
+      view.querySelector("#data-info").textContent = platform.dataInfo(articles.length);
+    }
     if (wasEmpty) {
       reviewQueue = null;
       questionSet = null;
@@ -153,8 +125,7 @@ function cancelRefresh() {
 }
 
 async function record(key, changes) {
-  await saveProgress(key, changes);
-  study.set(key, { ...study.get(key), ...changes });
+  study.set(key, await saveProgress(key, changes));
 }
 
 function storageError() {
@@ -175,18 +146,76 @@ function openArticle(article) {
   navigate("articles", { article, pane: "summary" });
 }
 
+const sectionLabels = {
+  economy: "Economy", finance: "Markets & Finance", politics: "Politics",
+  world: "World", business: "Business", tech: "Tech",
+};
+const labelCategory = value => ({
+  "energy-oil": "Energy & Oil", "commodities-futures": "Commodities & Futures",
+})[value] || value.split("-").map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
+
+function articleGroup(article) {
+  const [, root, sub, slug] = new URL(article.url, location.href).pathname.toLowerCase().split("/");
+  const key = root || article.section?.toLowerCase() || "";
+  if (key === "finance") {
+    const value = slug ? sub : "finance";
+    return ["finance", value === "finance" ? "일반" : labelCategory(value)];
+  }
+  if (key === "business") {
+    const value = ["energy-oil", "earnings"].includes(article.category) ? article.category : slug && sub;
+    return ["business", ["energy-oil", "earnings"].includes(value) ? labelCategory(value) : "기타"];
+  }
+  return [key, ""];
+}
+
+function reasonBadges(article) {
+  const reasons = Array.isArray(article.reasons) ? article.reasons : [];
+  const labels = [];
+  if (reasons.some(reason => reason === "multi_section" || reason.startsWith("topic:"))) labels.push("이슈");
+  if (reasons.includes("chart")) labels.push("차트");
+  for (const reason of reasons) {
+    if (reason.startsWith("finance:")) {
+      const value = reason.slice("finance:".length);
+      labels.push(value === "finance" ? "금융 일반" : labelCategory(value));
+    }
+    if (reason.startsWith("business:")) labels.push(labelCategory(reason.slice("business:".length)));
+  }
+  return [...new Set(labels)].map(label => element("span", label, "badge"));
+}
+
 function articleList() {
   view.append(title("기사"));
+  if (issues.length) {
+    const labels = issues.map(issue => `${issue.keyword} · 기사 ${issue.count}건`);
+    const more = labels.length > 5
+      ? group("details", null, element("summary", "이슈 더 보기"), points(labels.slice(5))) : null;
+    view.append(section("오늘의 이슈", issueDate ? muted(issueDate) : null, points(labels.slice(0, 5)), more));
+  }
   if (!articles.length) {
     view.append(muted("저장된 기사가 없습니다."), button("설정 열기", () => navigate("settings")));
     return;
   }
+  const sections = new Map();
   for (const article of articles) {
-    const row = button("", () => openArticle(article), "article-row card");
-    row.append(group("span", "meta", element("span", category(article.analysis.category), "badge"),
-      element("span", dateOf(article)), study.has(`seen:${article.url}`) ? null : element("span", "새 기사", "badge")),
-      element("strong", headline(article)));
-    view.append(row);
+    const [root, categoryName] = articleGroup(article);
+    if (!sections.has(root)) sections.set(root, new Map());
+    const categories = sections.get(root);
+    if (!categories.has(categoryName)) categories.set(categoryName, []);
+    categories.get(categoryName).push(article);
+  }
+  for (const [root, categories] of sections) {
+    const block = group("section", "article-section", element("h2", sectionLabels[root] || labelCategory(root || "기타")));
+    for (const [label, items] of categories) {
+      if (label) block.append(element("h3", label));
+      for (const article of items) {
+        const row = button("", () => openArticle(article), "article-row card");
+        row.append(group("span", "meta", ...reasonBadges(article), element("span", dateOf(article)),
+          study.has(`seen:${article.url}`) ? null : element("span", "새 기사", "badge")),
+          element("strong", headline(article)));
+        block.append(row);
+      }
+    }
+    view.append(block);
   }
 }
 
@@ -473,101 +502,79 @@ function quiz() {
   renderQuizQuestions(questionSet, true);
 }
 
-function field(label, type, value = "") {
-  const input = element("input");
-  input.type = type;
-  input.value = value;
-  input.required = type !== "password";
-  input.autocomplete = "off";
-  input.autocapitalize = "none";
-  input.spellcheck = false;
-  return { input, label: group("label", null, document.createTextNode(label), input) };
-}
-
-function backupDownload(records) {
-  const blob = new Blob([JSON.stringify({ version: 1, records }, null, 2)], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const link = element("a");
-  link.href = url;
-  link.download = `wsj-study-${localDate()}.json`;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 function settingsPage() {
   view.append(title("설정"));
-  const owner = field("GitHub 소유자", "text", settings.owner);
-  const repo = field("저장소 이름", "text", settings.repo);
-  const token = field("읽기 전용 GitHub 토큰", "password");
-  token.input.placeholder = settings.token ? "저장됨 · 교체할 때만 입력" : "fine-grained PAT";
-  token.input.autocomplete = "new-password";
-  const message = muted("");
-  message.setAttribute("role", "status");
-  const form = group("form", "card", element("h2", "GitHub 연결"),
-    muted("해당 저장소의 Contents 읽기 권한만 있는 토큰을 사용하세요. 토큰은 이 브라우저에 저장됩니다."),
-    owner.label, repo.label, token.label, message);
-  const save = element("button", "연결 저장", "primary");
-  save.type = "submit";
-  form.addEventListener("submit", async event => {
-    event.preventDefault();
-    const next = { owner: owner.input.value.trim(), repo: repo.input.value.trim(), token: token.input.value.trim() };
-    const previousSource = source();
-    const unchanged = `${next.owner}/${next.repo}`.toLowerCase() === previousSource;
-    if (!next.token && unchanged) next.token = settings.token;
-    if (!/^[\w.-]+$/.test(next.owner) || !/^[\w.-]+$/.test(next.repo) || !next.token) {
-      message.textContent = "소유자, 저장소 이름, 읽기 토큰을 확인하세요.";
-      return;
-    }
-    try {
-      saveSettings(next);
-      settings = next;
+  const connection = platform.connectionSettings({
+    async changeSource(reload) {
       cancelRefresh();
-      token.input.value = "";
-      replaceArticles(await readArticles(source()) || []);
-      navigate("articles");
-      await refreshData();
-    } catch {
-      storageError();
-    }
+      if (reload) {
+        replaceArticles(await readArticles(platform.sourceKey()) || []);
+        navigate("articles");
+        await refreshData();
+      }
+    },
+    showStatus, storageError,
   });
-  form.append(group("div", "actions", save, button("토큰 지우기", () => {
-    try {
-      const next = { owner: settings.owner, repo: settings.repo };
-      saveSettings(next);
-      settings = next;
-      cancelRefresh();
-      token.input.value = "";
-      token.input.placeholder = "fine-grained PAT";
-      showStatus("GitHub 토큰을 지웠습니다. 저장된 기사와 학습 기록은 계속 볼 수 있습니다.");
-    } catch {
-      storageError();
-    }
-  })));
-  if (dev) form.hidden = true;
   const file = element("input");
   file.type = "file";
   file.accept = ".json,application/json";
   file.hidden = true;
-  file.addEventListener("change", async () => {
-    if (!file.files[0]) return;
+  async function restore(text) {
     try {
-      await importStudy(JSON.parse(await file.files[0].text()));
-      study = new Map((await readStudy()).map(item => [item.id, item]));
+      await importStudy(JSON.parse(text));
+      setStudy(await readStudy());
       showStatus("학습 기록을 가져왔습니다.");
     } catch {
       showStatus("학습 기록을 가져오지 못했습니다. 백업 JSON을 확인하세요.");
+    }
+  }
+  file.addEventListener("change", async () => {
+    try {
+      if (file.files[0]) await restore(await file.files[0].text());
+    } catch {
+      showStatus("백업 파일을 읽지 못했습니다.");
     } finally {
       file.value = "";
     }
   });
   const results = [...study.keys()].filter(key => key.startsWith("quiz:")).length;
+  const copyFallback = element("textarea");
+  copyFallback.readOnly = true;
+  copyFallback.hidden = true;
+  copyFallback.setAttribute("aria-label", "백업 JSON 복사");
+  const pasted = element("textarea");
+  pasted.placeholder = "백업 JSON 붙여넣기";
+  pasted.setAttribute("aria-label", "백업 JSON 붙여넣기");
+  const copyButton = button(platform.backupLabel, async () => {
+    let serialized = "";
+    try {
+      const records = platform.settingsOnly ? [...study.values()] : await readStudy();
+      serialized = JSON.stringify({ version: 1, records }, null, 2);
+      await platform.exportBackup(serialized);
+      if (platform.settingsOnly) showStatus("학습 기록을 클립보드에 복사했습니다.");
+    } catch {
+      copyFallback.value = serialized;
+      copyFallback.hidden = false;
+      copyFallback.focus();
+      copyFallback.select();
+      showStatus("아래 백업 JSON을 직접 복사하세요.");
+    }
+  });
+  const fileButton = button(platform.settingsOnly ? "파일 가져오기" : "JSON 가져오기", () => file.click());
   const backup = section("학습 기록 백업",
     muted(`저장한 퀴즈 결과 ${results}건 · 별표, 복습 일정과 퀴즈 결과를 JSON으로 옮길 수 있습니다.`),
-    group("div", "actions", button("JSON 내보내기", async () => {
-      try { backupDownload(await readStudy()); } catch { storageError(); }
-    }), button("JSON 가져오기", () => file.click())), file);
-  view.append(form, backup, section("홈 화면에 설치",
-    muted("iPhone Safari는 공유 메뉴의 ‘홈 화면에 추가’를, Android Chrome은 메뉴의 ‘앱 설치’ 또는 ‘홈 화면에 추가’를 선택하세요.")));
+    group("div", "actions", copyButton, fileButton), file, copyFallback,
+    platform.settingsOnly ? pasted : null,
+    platform.settingsOnly ? button("붙여넣은 기록 가져오기", () => restore(pasted.value)) : null);
+  if (platform.settingsOnly) {
+    const dataInfo = muted(platform.dataInfo(articles.length));
+    dataInfo.id = "data-info";
+    view.append(section("기사 데이터", dataInfo), backup);
+  } else {
+    if (connection) view.append(connection);
+    view.append(backup, section("홈 화면에 설치",
+      muted("iPhone Safari는 공유 메뉴의 ‘홈 화면에 추가’를, Android Chrome은 메뉴의 ‘앱 설치’ 또는 ‘홈 화면에 추가’를 선택하세요.")));
+  }
 }
 
 function render() {
@@ -597,12 +604,22 @@ document.addEventListener("touchend", event => {
 }, { passive: true });
 document.addEventListener("touchcancel", () => { touchStart = null; }, { passive: true });
 
+function setStudy(records) {
+  study = new Map(records.map(item => [item.id, item]));
+  if (route.tab === "vocab" && !route.term) refreshVocabulary();
+  if (route.tab === "articles" && !route.article) render();
+  if (route.tab === "review") {
+    reviewQueue = null;
+    render();
+  }
+}
+
 async function start() {
   try {
-    const [cached, records] = await Promise.all([readArticles(source()), readStudy()]);
+    const [cached, records] = await Promise.all([readArticles(platform.sourceKey()), readStudy()]);
     replaceArticles(cached || []);
-    study = new Map(records.map(item => [item.id, item]));
-    if (cached?.length && !settings.token) route = { tab: "articles" };
+    setStudy(records);
+    if (articles.length && !platform.canRefresh()) route = { tab: "articles" };
   } catch {
     storageError();
   }
@@ -616,11 +633,10 @@ async function start() {
   window.addEventListener("online", refreshData);
   render();
   refreshData();
-  if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("./sw.js").catch(() => {
-      showStatus("오프라인 앱을 준비하지 못했습니다. HTTPS 또는 localhost에서 다시 여세요.");
-    });
-  }
+  platform.setupOffline?.().catch(() => {
+    showStatus("오프라인 앱을 준비하지 못했습니다. HTTPS 또는 localhost에서 다시 여세요.");
+  });
+  storage.connectStudy?.(setStudy);
 }
 
 start();
